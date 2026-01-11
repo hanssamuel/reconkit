@@ -1,0 +1,22 @@
+# Go binaries
+/bin/
+reconkit
+*.exe
+
+# Temporary scripts
+add_*.sh
+fix_*.sh
+clean_*.sh
+restore_*.sh
+restrict_*.sh
+upgrade_all.sh
+show_openssl_error.sh
+
+# Scan output
+results.json
+results.jsonl
+scans/
+
+# OS
+.DS_Store
+
