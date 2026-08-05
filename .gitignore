@@ -1,6 +1,6 @@
 # Go binaries
 /bin/
-reconkit
+/reconkit
 *.exe
 
 # Temporary scripts
@@ -19,3 +19,7 @@ scans/
 
 # OS
 .DS_Store
+
+# Editor/backup scratch files
+*.broken
+*.save
