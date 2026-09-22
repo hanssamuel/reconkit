@@ -154,6 +154,11 @@ func main() {
 			fmt.Println("Services:")
 			for _, sv := range services {
 				fmt.Printf("  %d (%s) -> %s\n", sv.Port, sv.Kind, sv.Detail)
+				if sv.TLS != nil && len(sv.TLS.WeakCiphers) > 0 {
+					for _, w := range sv.TLS.WeakCiphers {
+						fmt.Printf("    weak cipher: %s (%s)\n", w.Name, w.Reason)
+					}
+				}
 			}
 		}
 

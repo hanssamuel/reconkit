@@ -6,14 +6,38 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
 
 type Service struct {
-	Port   int    `json:"port"`
-	Kind   string `json:"kind"`   // http, https, postgres, ssh, unknown
-	Detail string `json:"detail"` // status/server/cert/etc
+	Port   int        `json:"port"`
+	Kind   string     `json:"kind"`   // http, https, postgres, ssh, unknown
+	Detail string     `json:"detail"` // status/server/cert/etc
+	TLS    *TLSDetail `json:"tls,omitempty"`
+}
+
+// CipherInfo describes one accepted cipher suite from enumeration.
+type CipherInfo struct {
+	ID      uint16 `json:"id"`
+	Name    string `json:"name"`
+	Version string `json:"version"` // negotiated TLS version for this suite
+
+	versionID uint16 // negotiated version id (unexported, used for classification)
+}
+
+// WeakCipher flags an accepted suite that should not be offered.
+type WeakCipher struct {
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
+}
+
+// TLSDetail carries cipher-suite enumeration results for a TLS service.
+type TLSDetail struct {
+	AcceptedCiphers   []CipherInfo `json:"accepted_ciphers,omitempty"`
+	NegotiatedVersion string       `json:"negotiated_version,omitempty"`
+	WeakCiphers       []WeakCipher `json:"weak_ciphers,omitempty"`
 }
 
 // Fingerprint tries lightweight probes on open ports.
@@ -48,8 +72,9 @@ func Fingerprint(host string, ports []int, timeout time.Duration) []Service {
 
 		// TLS fingerprinting (restricted)
 		if tlsPorts[p] {
-			if det := tlsProbe(host, p, timeout); det != "" {
-				out = append(out, Service{Port: p, Kind: "https", Detail: det})
+			det, td := tlsProbe(host, p, timeout)
+			if det != "" {
+				out = append(out, Service{Port: p, Kind: "https", Detail: det, TLS: td})
 				continue
 			}
 		}
@@ -160,7 +185,7 @@ func postgresProbe(host string, port int, timeout time.Duration) string {
 	return s
 }
 
-func tlsProbe(host string, port int, timeout time.Duration) string {
+func tlsProbe(host string, port int, timeout time.Duration) (string, *TLSDetail) {
 	// Try Go TLS first. Some routers reject Go; we fall back to OpenSSL.
 	d := &net.Dialer{Timeout: timeout}
 	cfg := &tls.Config{
@@ -181,13 +206,13 @@ func tlsProbe(host string, port int, timeout time.Duration) string {
 
 	conn, err := tls.DialWithDialer(d, "tcp", fmt.Sprintf("%s:%d", host, port), cfg)
 	if err != nil {
-		return opensslTLSProbe(host, port, timeout)
+		return opensslTLSProbe(host, port, timeout), nil
 	}
 	defer conn.Close()
 
 	state := conn.ConnectionState()
 	if len(state.PeerCertificates) == 0 {
-		return "tls (no cert)"
+		return "tls (no cert)", nil
 	}
 
 	cert := state.PeerCertificates[0]
@@ -199,7 +224,124 @@ func tlsProbe(host string, port int, timeout time.Duration) string {
 	if issuer == "" {
 		issuer = "(no issuer CN)"
 	}
-	return fmt.Sprintf("CN=%s | Issuer=%s | NotAfter=%s", cn, issuer, cert.NotAfter.Format("2006-01-02"))
+	detail := fmt.Sprintf("CN=%s | Issuer=%s | NotAfter=%s", cn, issuer, cert.NotAfter.Format("2006-01-02"))
+
+	// Enumerate accepted cipher suites on the Go-TLS path only.
+	td := &TLSDetail{NegotiatedVersion: tlsVersionName(state.Version)}
+	for _, c := range enumerateCiphers(host, port, timeout, cfg) {
+		td.AcceptedCiphers = append(td.AcceptedCiphers, c)
+		if isWeakCipher(c.ID, c.versionID) {
+			td.WeakCiphers = append(td.WeakCiphers, WeakCipher{
+				Name:   c.Name,
+				Reason: weakCipherReason(c.ID, c.versionID),
+			})
+		}
+	}
+
+	return detail, td
+}
+
+// enumerateCiphers probes each candidate suite one at a time, offering only
+// that suite, and returns the ones the server accepts with their negotiated
+// TLS version.
+func enumerateCiphers(host string, port int, timeout time.Duration, base *tls.Config) []CipherInfo {
+	suiteTimeout := timeout
+	if suiteTimeout < time.Second {
+		suiteTimeout = time.Second
+	}
+
+	candidates := tls.CipherSuites()
+	candidates = append(candidates, tls.InsecureCipherSuites()...)
+
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	accepted := []CipherInfo{}
+
+	for _, cs := range candidates {
+		cfg := &tls.Config{
+			InsecureSkipVerify: base.InsecureSkipVerify,
+			ServerName:         base.ServerName,
+			MinVersion:         base.MinVersion,
+			MaxVersion:         base.MaxVersion,
+			CipherSuites:       []uint16{cs.ID},
+		}
+
+		raw, err := (&net.Dialer{Timeout: suiteTimeout}).Dial("tcp", addr)
+		if err != nil {
+			continue
+		}
+		_ = raw.SetDeadline(time.Now().Add(suiteTimeout))
+
+		conn := tls.Client(raw, cfg)
+		if err := conn.Handshake(); err != nil {
+			_ = conn.Close()
+			continue
+		}
+		st := conn.ConnectionState()
+		accepted = append(accepted, CipherInfo{
+			ID:        cs.ID,
+			Name:      tls.CipherSuiteName(cs.ID),
+			Version:   tlsVersionName(st.Version),
+			versionID: st.Version,
+		})
+		_ = conn.Close()
+	}
+
+	return accepted
+}
+
+func tlsVersionName(v uint16) string {
+	switch v {
+	case tls.VersionTLS10:
+		return "TLS1.0"
+	case tls.VersionTLS11:
+		return "TLS1.1"
+	case tls.VersionTLS12:
+		return "TLS1.2"
+	case tls.VersionTLS13:
+		return "TLS1.3"
+	default:
+		return fmt.Sprintf("unknown(0x%04x)", v)
+	}
+}
+
+// insecureCipherIDs is the set of suites Go marks insecure (RC4, 3DES).
+var insecureCipherIDs = func() map[uint16]bool {
+	m := map[uint16]bool{}
+	for _, cs := range tls.InsecureCipherSuites() {
+		m[cs.ID] = true
+	}
+	return m
+}()
+
+// isWeakCipher reports whether an accepted cipher suite is considered weak:
+// an insecure suite (RC4/3DES), a version below TLS 1.2, or a CBC-mode suite.
+// Pure function, no network.
+func isWeakCipher(suiteID uint16, version uint16) bool {
+	if version < tls.VersionTLS12 {
+		return true
+	}
+	if insecureCipherIDs[suiteID] {
+		return true
+	}
+	if strings.Contains(tls.CipherSuiteName(suiteID), "CBC") {
+		return true
+	}
+	return false
+}
+
+// weakCipherReason explains why an accepted suite was flagged. Empty when
+// the suite is not weak. Pure function, no network.
+func weakCipherReason(suiteID uint16, version uint16) string {
+	if insecureCipherIDs[suiteID] {
+		return "insecure suite (RC4, 3DES, or no forward secrecy)"
+	}
+	if version < tls.VersionTLS12 {
+		return "negotiated below TLS 1.2 (" + tlsVersionName(version) + ")"
+	}
+	if strings.Contains(tls.CipherSuiteName(suiteID), "CBC") {
+		return "CBC-mode cipher"
+	}
+	return ""
 }
 
 func opensslTLSProbe(host string, port int, timeout time.Duration) string {
